@@ -1,5 +1,7 @@
 import argparse
 import math
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +21,11 @@ LIVE_UPDATE_EVERY = 5
 LIVE_WINDOW_SECONDS = 10
 LIVE_AVERAGE_WINDOWS = 6
 LIVE_MODEL_ARCH = ModelArch.MEDIUM_STREAMING
+TOO_FAST_WPM_THRESHOLD = 160
+IMMEDIATE_ALERT_WPM_THRESHOLD = 200
+ALERT_CONSECUTIVE_UPDATES = 2
+ALERT_COOLDOWN_SECONDS = 15
+NOTIFY_SEND_COMMAND = "notify-send"
 
 
 def parse_args() -> argparse.Namespace:
@@ -110,6 +117,82 @@ def format_duration(duration_seconds: float) -> str:
     if rounded.is_integer():
         return f"{int(rounded)}s"
     return f"{rounded:.1f}s"
+
+
+def ring_terminal_bell() -> None:
+    print("\a", end="", flush=True)
+
+
+def desktop_notifications_available() -> bool:
+    return shutil.which(NOTIFY_SEND_COMMAND) is not None
+
+
+def send_desktop_notification(title: str, body: str, urgent: bool = False) -> bool:
+    if not desktop_notifications_available():
+        return False
+
+    command = [
+        NOTIFY_SEND_COMMAND,
+        "--app-name",
+        "Speech Speed Analyzer",
+        "--urgency",
+        "critical" if urgent else "normal",
+        title,
+        body,
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False
+
+    return result.returncode == 0
+
+
+def should_ring_speed_alert(
+    current_wpm: int,
+    consecutive_fast_updates: int,
+    elapsed_seconds: float,
+    last_alert_at: float,
+) -> bool:
+    if elapsed_seconds - last_alert_at < ALERT_COOLDOWN_SECONDS:
+        return False
+    if current_wpm > IMMEDIATE_ALERT_WPM_THRESHOLD:
+        return True
+    return (
+        current_wpm > TOO_FAST_WPM_THRESHOLD
+        and consecutive_fast_updates >= ALERT_CONSECUTIVE_UPDATES
+    )
+
+
+def get_alert_text(current_wpm: int) -> str:
+    if current_wpm > IMMEDIATE_ALERT_WPM_THRESHOLD:
+        return "ALERT: way too fast"
+    if current_wpm > TOO_FAST_WPM_THRESHOLD:
+        return "ALERT: slow down"
+    return ""
+
+
+def send_speed_alert(current_wpm: int, average_wpm: int, latest_text: str) -> str:
+    title = "Speaking too fast"
+    body = (
+        f"Current speed: {current_wpm} WPM. "
+        f"Average: {average_wpm} WPM. Aim for {IDEAL_RANGE_TEXT}."
+    )
+    if latest_text:
+        body += f" Latest: {latest_text}"
+
+    urgent = current_wpm > IMMEDIATE_ALERT_WPM_THRESHOLD
+    if send_desktop_notification(title, body, urgent=urgent):
+        return get_alert_text(current_wpm)
+
+    ring_terminal_bell()
+    return f"{get_alert_text(current_wpm)} (desktop notifications unavailable)"
 
 
 def record_audio(duration_seconds: float) -> np.ndarray:
@@ -270,11 +353,14 @@ def print_live_report(
     average_wpm: int,
     verdict: str,
     latest_text: str,
+    alert_text: str = "",
 ) -> None:
     message = (
         f"{format_duration(elapsed_seconds)} | Current: {current_wpm} WPM | "
         f"Average: {average_wpm} WPM | Verdict: {verdict}"
     )
+    if alert_text:
+        message += f" | {alert_text}"
     if latest_text:
         message += f" | Latest: {latest_text}"
     print(message)
@@ -288,6 +374,8 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
     rolling_wpms: deque[int] = deque(maxlen=LIVE_AVERAGE_WINDOWS)
     sample_count = 0
     stream_error: list[Exception | None] = [None]
+    consecutive_fast_updates = 0
+    last_alert_at = -float("inf")
 
     listener = LiveStatsListener(completed_lines, completed_ids, lock)
 
@@ -316,8 +404,16 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
 
     print(
         "Listening live with Moonshine v2 medium. "
-        f"Reporting every {update_every}s over the latest {window_seconds}s. Press Ctrl+C to stop."
+        f"Reporting every {update_every}s over the latest {window_seconds}s. "
+        "Desktop notifications fire if you stay above 160 WPM, or immediately above 200 WPM. "
+        "Press Ctrl+C to stop."
     )
+    if not desktop_notifications_available():
+        print(
+            "Desktop notifications are not available on this machine. "
+            "Falling back to a terminal bell. Install `notify-send` to enable pop-up alerts.",
+            file=sys.stderr,
+        )
 
     next_report = time.monotonic() + update_every
     return_code = 0
@@ -356,18 +452,39 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
                         lock,
                     )
                     current_wpm = calculate_wpm(word_count, active_window)
+                    if current_wpm > TOO_FAST_WPM_THRESHOLD:
+                        consecutive_fast_updates += 1
+                    else:
+                        consecutive_fast_updates = 0
+
                     rolling_wpms.append(current_wpm)
                     average_wpm = (
                         round(sum(rolling_wpms) / len(rolling_wpms))
                         if rolling_wpms
                         else 0
                     )
+
+                    if should_ring_speed_alert(
+                        current_wpm,
+                        consecutive_fast_updates,
+                        elapsed_seconds,
+                        last_alert_at,
+                    ):
+                        alert_text = send_speed_alert(
+                            current_wpm,
+                            average_wpm if rolling_wpms else current_wpm,
+                            latest_text,
+                        )
+                        last_alert_at = elapsed_seconds
+                    else:
+                        alert_text = get_alert_text(current_wpm)
                     print_live_report(
                         elapsed_seconds,
                         current_wpm,
                         average_wpm,
                         get_verdict(current_wpm),
                         latest_text,
+                        alert_text,
                     )
                     next_report += update_every
 
@@ -424,6 +541,7 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
         average_wpm,
         get_verdict(current_wpm),
         latest_text,
+        get_alert_text(current_wpm),
     )
     return return_code
 
