@@ -1,10 +1,12 @@
 import argparse
 import math
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 
 import numpy as np
@@ -20,12 +22,15 @@ IDEAL_RANGE_TEXT = "120-160 WPM"
 LIVE_UPDATE_EVERY = 5
 LIVE_WINDOW_SECONDS = 10
 LIVE_AVERAGE_WINDOWS = 6
-LIVE_MODEL_ARCH = ModelArch.MEDIUM_STREAMING
+LIVE_MODEL_ARCH = ModelArch.TINY_STREAMING
+ONCE_MODEL_ARCH = ModelArch.MEDIUM_STREAMING
 TOO_FAST_WPM_THRESHOLD = 160
 IMMEDIATE_ALERT_WPM_THRESHOLD = 200
 ALERT_CONSECUTIVE_UPDATES = 2
 ALERT_COOLDOWN_SECONDS = 15
 NOTIFY_SEND_COMMAND = "notify-send"
+DEFAULT_DB_PATH = "speech_analyzer.db"
+MAX_LATEST_TEXT_LENGTH = 180
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,13 +52,24 @@ def parse_args() -> argparse.Namespace:
         "--update-every",
         type=int,
         default=LIVE_UPDATE_EVERY,
-        help="How often live mode reports WPM in seconds (default: 5)",
+        help=(
+            f"How often live mode reports WPM in seconds (default: {LIVE_UPDATE_EVERY})"
+        ),
     )
     parser.add_argument(
         "--window",
         type=int,
         default=LIVE_WINDOW_SECONDS,
-        help="How many recent seconds live mode uses for current WPM (default: 10)",
+        help=(
+            "How many recent seconds live mode uses for current WPM "
+            f"(default: {LIVE_WINDOW_SECONDS})"
+        ),
+    )
+    parser.add_argument(
+        "--db-path",
+        type=str,
+        default=DEFAULT_DB_PATH,
+        help=f"SQLite database file path (default: {DEFAULT_DB_PATH})",
     )
     args = parser.parse_args()
 
@@ -117,6 +133,153 @@ def format_duration(duration_seconds: float) -> str:
     if rounded.is_integer():
         return f"{int(rounded)}s"
     return f"{rounded:.1f}s"
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def get_speed_zone(wpm: int) -> str:
+    if wpm < 100:
+        return "too_slow"
+    if wpm <= 120:
+        return "slightly_slow"
+    if wpm <= 160:
+        return "ideal"
+    if wpm <= 200:
+        return "slightly_fast"
+    return "too_fast"
+
+
+def trim_latest_text(text: str) -> str:
+    clean = normalize_transcript(text)
+    return clean[:MAX_LATEST_TEXT_LENGTH]
+
+
+def init_db(db_path: str) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER,
+                mode TEXT NOT NULL CHECK (mode IN ('live', 'once')),
+                model_arch TEXT NOT NULL,
+                update_every_seconds INTEGER,
+                window_seconds INTEGER,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS measurements (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                measured_at INTEGER NOT NULL,
+                current_wpm INTEGER NOT NULL,
+                average_wpm INTEGER NOT NULL,
+                word_count INTEGER NOT NULL,
+                window_seconds REAL NOT NULL,
+                speed_zone TEXT NOT NULL CHECK (
+                    speed_zone IN ('too_slow', 'slightly_slow', 'ideal', 'slightly_fast', 'too_fast')
+                ),
+                latest_text TEXT,
+                alert_triggered INTEGER NOT NULL DEFAULT 0 CHECK (alert_triggered IN (0, 1)),
+                FOREIGN KEY (session_id) REFERENCES sessions(id)
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_measurements_session_id ON measurements(session_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_measurements_measured_at ON measurements(measured_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_measurements_speed_zone ON measurements(speed_zone)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_measurements_alert_triggered ON measurements(alert_triggered)"
+        )
+
+
+def create_session(
+    conn: sqlite3.Connection,
+    mode: str,
+    model_arch: ModelArch,
+    update_every_seconds: int | None,
+    window_seconds: int | None,
+) -> str:
+    session_id = str(uuid.uuid4())
+    ts = now_ms()
+    conn.execute(
+        """
+        INSERT INTO sessions (
+            id, started_at, ended_at, mode, model_arch, update_every_seconds, window_seconds, created_at
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+        """,
+        (
+            session_id,
+            ts,
+            mode,
+            model_arch.name,
+            update_every_seconds,
+            window_seconds,
+            ts,
+        ),
+    )
+    return session_id
+
+
+def finish_session(conn: sqlite3.Connection, session_id: str) -> None:
+    conn.execute(
+        "UPDATE sessions SET ended_at = ? WHERE id = ?", (now_ms(), session_id)
+    )
+
+
+def save_measurement(
+    conn: sqlite3.Connection,
+    session_id: str,
+    current_wpm: int,
+    average_wpm: int,
+    word_count: int,
+    window_seconds: float,
+    latest_text: str,
+    alert_triggered: bool,
+) -> None:
+    if word_count <= 0:
+        return
+    conn.execute(
+        """
+        INSERT INTO measurements (
+            id,
+            session_id,
+            measured_at,
+            current_wpm,
+            average_wpm,
+            word_count,
+            window_seconds,
+            speed_zone,
+            latest_text,
+            alert_triggered
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(uuid.uuid4()),
+            session_id,
+            now_ms(),
+            current_wpm,
+            average_wpm,
+            word_count,
+            float(window_seconds),
+            get_speed_zone(current_wpm),
+            trim_latest_text(latest_text) if latest_text else None,
+            1 if alert_triggered else 0,
+        ),
+    )
 
 
 def ring_terminal_bell() -> None:
@@ -366,7 +529,8 @@ def print_live_report(
     print(message)
 
 
-def run_live_mode(update_every: int, window_seconds: int) -> int:
+def run_live_mode(update_every: int, window_seconds: int, db_path: str) -> int:
+    init_db(db_path)
     model_path, model_arch = load_model(LIVE_MODEL_ARCH)
     lock = threading.Lock()
     completed_lines: deque = deque()
@@ -383,6 +547,16 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
         transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
         stream = transcriber.create_stream(update_interval=0.5)
         stream.add_listener(listener)
+        db_conn = sqlite3.connect(db_path)
+        db_conn.execute("PRAGMA foreign_keys = ON")
+        session_id = create_session(
+            db_conn,
+            mode="live",
+            model_arch=LIVE_MODEL_ARCH,
+            update_every_seconds=update_every,
+            window_seconds=window_seconds,
+        )
+        db_conn.commit()
     except Exception as exc:
         print(f"Error: Failed to start live transcriber: {exc}", file=sys.stderr)
         return 1
@@ -403,7 +577,7 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
             stream_error[0] = exc
 
     print(
-        "Listening live with Moonshine v2 medium. "
+        "Listening live with Moonshine v2 tiny. "
         f"Reporting every {update_every}s over the latest {window_seconds}s. "
         "Desktop notifications fire if you stay above 160 WPM, or immediately above 200 WPM. "
         "Press Ctrl+C to stop."
@@ -470,6 +644,7 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
                         elapsed_seconds,
                         last_alert_at,
                     ):
+                        alert_triggered = True
                         alert_text = send_speed_alert(
                             current_wpm,
                             average_wpm if rolling_wpms else current_wpm,
@@ -477,7 +652,20 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
                         )
                         last_alert_at = elapsed_seconds
                     else:
+                        alert_triggered = False
                         alert_text = get_alert_text(current_wpm)
+
+                    save_measurement(
+                        db_conn,
+                        session_id,
+                        current_wpm,
+                        average_wpm,
+                        word_count,
+                        active_window,
+                        latest_text,
+                        alert_triggered,
+                    )
+                    db_conn.commit()
                     print_live_report(
                         elapsed_seconds,
                         current_wpm,
@@ -518,6 +706,12 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
                         )
         except Exception:
             pass
+        try:
+            finish_session(db_conn, session_id)
+            db_conn.commit()
+            db_conn.close()
+        except Exception:
+            pass
         stream.close()
         transcriber.close()
 
@@ -546,30 +740,68 @@ def run_live_mode(update_every: int, window_seconds: int) -> int:
     return return_code
 
 
-def run_once_mode(duration_seconds: int) -> int:
-    model_path, model_arch = load_model(LIVE_MODEL_ARCH)
+def run_once_mode(duration_seconds: int, db_path: str) -> int:
+    init_db(db_path)
+    model_path, model_arch = load_model(ONCE_MODEL_ARCH)
 
+    session_id = None
+    db_conn = None
+    return_code = 0
     try:
+        db_conn = sqlite3.connect(db_path)
+        db_conn.execute("PRAGMA foreign_keys = ON")
+        session_id = create_session(
+            db_conn,
+            mode="once",
+            model_arch=ONCE_MODEL_ARCH,
+            update_every_seconds=None,
+            window_seconds=duration_seconds,
+        )
+        db_conn.commit()
         audio = record_audio(duration_seconds)
         print("\nTranscribing...\n")
         transcript = transcribe_audio_streaming(audio, model_path, model_arch)
-    except RuntimeError as exc:
+    except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        return_code = 1
+        transcript = ""
+        word_count = 0
+        actual_duration_seconds = 0.0
+        wpm = 0
+    else:
+        transcript = normalize_transcript(transcript)
+        actual_duration_seconds = get_duration_seconds(audio)
+        word_count = count_words(transcript)
+        wpm = calculate_wpm(word_count, actual_duration_seconds)
 
-    transcript = normalize_transcript(transcript)
-    actual_duration_seconds = get_duration_seconds(audio)
-    word_count = count_words(transcript)
-    wpm = calculate_wpm(word_count, actual_duration_seconds)
-    print_results(transcript, word_count, actual_duration_seconds, wpm)
-    return 0
+    try:
+        if db_conn is not None and session_id is not None:
+            save_measurement(
+                db_conn,
+                session_id,
+                current_wpm=wpm,
+                average_wpm=wpm,
+                word_count=word_count,
+                window_seconds=actual_duration_seconds,
+                latest_text=transcript,
+                alert_triggered=False,
+            )
+            finish_session(db_conn, session_id)
+            db_conn.commit()
+    finally:
+        if db_conn is not None:
+            db_conn.close()
+
+    if return_code == 0:
+        print_results(transcript, word_count, actual_duration_seconds, wpm)
+    return return_code
 
 
 def main() -> int:
     args = parse_args()
     if args.once:
-        return run_once_mode(args.time)
-    return run_live_mode(args.update_every, args.window)
+        return run_once_mode(args.time, args.db_path)
+    return run_live_mode(args.update_every, args.window, args.db_path)
 
 
 if __name__ == "__main__":
